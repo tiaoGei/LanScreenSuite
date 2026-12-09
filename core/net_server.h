@@ -16,6 +16,7 @@ public:
     bool start(uint16_t port = DEFAULT_STREAM_PORT);
     void stop();
     int clientCount() const { return m_clients.size(); }
+    qint64 maxPendingBytes() const;
 
     void broadcast(PacketType type, const QByteArray& payload, uint8_t flags = FLAG_NONE);
     void sendTo(QTcpSocket* client, PacketType type, const QByteArray& payload, uint8_t flags = FLAG_NONE);

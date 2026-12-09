@@ -7,6 +7,7 @@
 #include <QLabel>
 #include <QSpinBox>
 #include <QTimer>
+#include <QUdpSocket>
 #include <QVector>
 #include <QString>
 #include "net_server.h"
@@ -40,6 +41,7 @@ private slots:
     void onWindowSelectionChanged(int index);
     void onBitrateChanged(int value);
     void onFlushFrameTick();
+    void onBeaconTick();
     void onClientConnected(const QString& ip);
     void onClientDisconnected(const QString& ip);
 
@@ -54,6 +56,8 @@ private:
     NetServer* m_server = nullptr;
     ScreenCapturer m_capturer;
     QTimer* m_flushTimer = nullptr;
+    QUdpSocket* m_beaconSocket = nullptr;
+    QTimer* m_beaconTimer = nullptr;
 
     bool m_streaming = false;
     int m_bitrateMbps = 15;

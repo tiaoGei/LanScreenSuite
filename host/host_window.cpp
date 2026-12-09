@@ -10,13 +10,18 @@ HostWindow::HostWindow(QWidget* parent)
     : QMainWindow(parent) {
     m_server = new NetServer(this);
     m_flushTimer = new QTimer(this);
-    m_flushTimer->setInterval(33);
+    m_flushTimer->setInterval(16);
+
+    m_beaconSocket = new QUdpSocket(this);
+    m_beaconTimer = new QTimer(this);
+    m_beaconTimer->setInterval(1000);
 
     setupUi();
 
     connect(m_server, &NetServer::clientConnected, this, &HostWindow::onClientConnected);
     connect(m_server, &NetServer::clientDisconnected, this, &HostWindow::onClientDisconnected);
     connect(m_flushTimer, &QTimer::timeout, this, &HostWindow::onFlushFrameTick);
+    connect(m_beaconTimer, &QTimer::timeout, this, &HostWindow::onBeaconTick);
 
     onModeChanged();
     onRefreshWindows();
@@ -24,6 +29,9 @@ HostWindow::HostWindow(QWidget* parent)
 }
 
 HostWindow::~HostWindow() {
+    if (m_beaconTimer) {
+        m_beaconTimer->stop();
+    }
     if (m_flushTimer) {
         m_flushTimer->stop();
     }
@@ -65,10 +73,7 @@ int HostWindow::jpegQualityFromBitrate() const {
 }
 
 int HostWindow::maxCaptureWidthFromBitrate() const {
-    if (m_bitrateMbps <= 8) {
-        return 2560;
-    }
-    return 0; // 0 = 原生 Retina 物理像素全分辨率
+    return 0; // 保持原生 Retina 全分辨率
 }
 
 void HostWindow::applyCaptureSource() {
@@ -187,8 +192,11 @@ void HostWindow::onToggleStream() {
         m_toggleStreamBtn->setText(QStringLiteral("停止推流"));
         applyCaptureSource();
         m_flushTimer->start();
+        m_beaconTimer->start();
+        onBeaconTick();
         m_server->broadcast(PacketType::HEARTBEAT, QByteArray("host_ready"));
     } else {
+        m_beaconTimer->stop();
         m_flushTimer->stop();
         m_capturer.stopCapture();
         m_server->stop();
@@ -197,6 +205,31 @@ void HostWindow::onToggleStream() {
         m_toggleStreamBtn->setText(QStringLiteral("开始监听并推流"));
     }
     updateStatusSummary();
+}
+
+void HostWindow::onBeaconTick() {
+    if (!m_streaming || !m_beaconSocket) {
+        return;
+    }
+    const quint16 streamPort = static_cast<quint16>(m_portSpin->value());
+    const quint16 discoverPort = static_cast<quint16>(DEFAULT_STREAM_PORT + 1);
+    const QByteArray payload = QStringLiteral("LANSCREEN_HOST:%1").arg(streamPort).toUtf8();
+
+    m_beaconSocket->writeDatagram(payload, QHostAddress::Broadcast, discoverPort);
+    const QList<QNetworkInterface> ifaces = QNetworkInterface::allInterfaces();
+    for (const QNetworkInterface& iface : ifaces) {
+        if (!(iface.flags() & QNetworkInterface::IsUp) ||
+            !(iface.flags() & QNetworkInterface::IsRunning) ||
+            (iface.flags() & QNetworkInterface::IsLoopBack)) {
+            continue;
+        }
+        const QList<QNetworkAddressEntry> entries = iface.addressEntries();
+        for (const QNetworkAddressEntry& entry : entries) {
+            if (entry.ip().protocol() == QAbstractSocket::IPv4Protocol && !entry.broadcast().isNull()) {
+                m_beaconSocket->writeDatagram(payload, entry.broadcast(), discoverPort);
+            }
+        }
+    }
 }
 
 void HostWindow::onModeChanged() {
@@ -260,6 +293,10 @@ void HostWindow::onFlushFrameTick() {
         return;
     }
 
+    if (m_server->maxPendingBytes() > 350 * 1024) {
+        return;
+    }
+
     const QByteArray frame = m_capturer.takeLatestFrame();
     if (frame.isEmpty()) {
         return;
@@ -296,6 +333,6 @@ void HostWindow::updateStatusSummary() {
     if (!m_streaming) {
         m_statusLabel->setText(QStringLiteral("已停止 | 模式: %1").arg(modeName));
     } else {
-        m_statusLabel->setText(QStringLiteral("监听中 | 模式: %1").arg(modeName));
+        m_statusLabel->setText(QStringLiteral("监听中（自动广播中） | 模式: %1").arg(modeName));
     }
 }

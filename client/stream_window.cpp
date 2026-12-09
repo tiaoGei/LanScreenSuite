@@ -1,9 +1,9 @@
 #include "stream_window.h"
 #include <QPainter>
-#include <QRectF>
 #include <QColor>
 #include <QFont>
-#include <algorithm>
+#include <QDateTime>
+#include <QMetaObject>
 
 StreamWindow::StreamWindow(QWidget* parent)
     : QWidget(parent) {
@@ -20,6 +20,19 @@ StreamWindow::StreamWindow(QWidget* parent)
     p.setFont(QFont(QStringLiteral("Sans Serif"), 24));
     p.drawText(m_currentFrame.rect(), Qt::AlignCenter,
                QStringLiteral("接收端已就绪（等待视频帧流）\n双击画面或 F11 切换全屏 | Esc 退出全屏 | Ctrl+I 切换状态"));
+
+    m_decodeThread = std::thread(&StreamWindow::decodeLoop, this);
+}
+
+StreamWindow::~StreamWindow() {
+    {
+        std::lock_guard<std::mutex> lock(m_decodeMutex);
+        m_stopDecode = true;
+    }
+    m_decodeCv.notify_one();
+    if (m_decodeThread.joinable()) {
+        m_decodeThread.join();
+    }
 }
 
 void StreamWindow::updateFrame(const QImage& frame, double latencyMs, double fps) {
@@ -31,25 +44,70 @@ void StreamWindow::updateFrame(const QImage& frame, double latencyMs, double fps
     update();
 }
 
-void StreamWindow::onEncodedFrameReceived(const QByteArray& encodedBytes) {
+void StreamWindow::onEncodedFrameReceived(const QByteArray& encodedBytes, uint64_t senderTimestampUs) {
     if (encodedBytes.isEmpty()) {
         return;
     }
 
-    QImage img;
-    if (!img.loadFromData(encodedBytes, "JPG") || img.isNull()) {
-        return;
+    {
+        std::lock_guard<std::mutex> lock(m_decodeMutex);
+        m_pendingEncoded = encodedBytes;
+        m_pendingTimestampUs = senderTimestampUs;
+        m_hasPendingFrame = true;
     }
+    m_decodeCv.notify_one();
+}
 
-    ++m_framesInWindow;
-    const qint64 elapsedMs = m_fpsTimer.elapsed();
-    if (elapsedMs >= 500) {
-        m_fps = (static_cast<double>(m_framesInWindow) * 1000.0) / static_cast<double>(elapsedMs);
-        m_framesInWindow = 0;
-        m_fpsTimer.restart();
+void StreamWindow::decodeLoop() {
+    while (true) {
+        QByteArray bytes;
+        uint64_t tsUs = 0;
+
+        {
+            std::unique_lock<std::mutex> lock(m_decodeMutex);
+            m_decodeCv.wait(lock, [this]() {
+                return m_stopDecode || m_hasPendingFrame;
+            });
+            if (m_stopDecode) {
+                break;
+            }
+            bytes.swap(m_pendingEncoded);
+            tsUs = m_pendingTimestampUs;
+            m_hasPendingFrame = false;
+        }
+
+        QElapsedTimer decodeTimer;
+        decodeTimer.start();
+
+        QImage img;
+        if (!img.loadFromData(bytes, "JPG") || img.isNull()) {
+            continue;
+        }
+        if (img.format() != QImage::Format_RGB32) {
+            img = img.convertToFormat(QImage::Format_RGB32);
+        }
+
+        const double decodeMs = static_cast<double>(decodeTimer.nsecsElapsed()) / 1e6;
+
+        QMetaObject::invokeMethod(this, [this, img, tsUs, decodeMs]() {
+            ++m_framesInWindow;
+            const qint64 elapsedMs = m_fpsTimer.elapsed();
+            if (elapsedMs >= 500) {
+                m_fps = (static_cast<double>(m_framesInWindow) * 1000.0) / static_cast<double>(elapsedMs);
+                m_framesInWindow = 0;
+                m_fpsTimer.restart();
+            }
+
+            double latMs = decodeMs;
+            if (tsUs > 0) {
+                const uint64_t nowUs = static_cast<uint64_t>(QDateTime::currentMSecsSinceEpoch()) * 1000ULL;
+                if (nowUs >= tsUs && (nowUs - tsUs) < 5000000ULL) {
+                    latMs = static_cast<double>(nowUs - tsUs) / 1000.0;
+                }
+            }
+            updateFrame(img, latMs, m_fps);
+        }, Qt::QueuedConnection);
     }
-
-    updateFrame(img, 0.0, m_fps);
 }
 
 void StreamWindow::setConnectionStateText(const QString& text) {
@@ -87,7 +145,7 @@ void StreamWindow::paintEvent(QPaintEvent* event) {
     }
 
     if (m_showOverlay) {
-        const QRect boxRect(16, 16, 300, 74);
+        const QRect boxRect(16, 16, 330, 74);
         painter.fillRect(boxRect, QColor(0, 0, 0, 165));
         painter.setPen(QColor(240, 240, 240));
         painter.setFont(QFont(QStringLiteral("Monospace"), 11));

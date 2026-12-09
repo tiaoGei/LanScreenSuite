@@ -1,6 +1,7 @@
 #include "net_server.h"
 #include <QDateTime>
 #include <QHostAddress>
+#include <algorithm>
 #include <cstring>
 
 NetServer::NetServer(QObject* parent) : QObject(parent) {
@@ -31,6 +32,16 @@ void NetServer::stop() {
     }
 }
 
+qint64 NetServer::maxPendingBytes() const {
+    qint64 maxBytes = 0;
+    for (QTcpSocket* client : m_clients) {
+        if (client->state() == QAbstractSocket::ConnectedState) {
+            maxBytes = std::max(maxBytes, client->bytesToWrite());
+        }
+    }
+    return maxBytes;
+}
+
 QByteArray NetServer::packData(PacketType type, const QByteArray& payload, uint8_t flags) const {
     PacketHeader header{};
     header.magic = PACKET_MAGIC;
@@ -57,10 +68,11 @@ void NetServer::broadcast(PacketType type, const QByteArray& payload, uint8_t fl
         if (client->state() != QAbstractSocket::ConnectedState) continue;
 
         if (type == PacketType::VIDEO_FRAME && !isKeyFrame &&
-            client->bytesToWrite() > 4 * 1024 * 1024) {
+            client->bytesToWrite() > 350 * 1024) {
             continue;
         }
         client->write(frame);
+        client->flush();
     }
 }
 
@@ -73,6 +85,7 @@ void NetServer::onNewConnection() {
     while (m_server->hasPendingConnections()) {
         QTcpSocket* client = m_server->nextPendingConnection();
         client->setSocketOption(QAbstractSocket::LowDelayOption, 1);
+        client->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, 512 * 1024);
         m_clients.append(client);
         m_recvBuffers.insert(client, QByteArray());
 

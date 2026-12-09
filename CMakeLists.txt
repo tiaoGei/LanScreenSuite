@@ -75,7 +75,6 @@ target_link_libraries(lan_client PRIVATE
     Qt6::Network
 )
 
-# 投屏发送端仅在 macOS 上构建
 if(APPLE)
     enable_language(OBJCXX)
 
@@ -84,6 +83,8 @@ if(APPLE)
     find_library(SCREENCAPTUREKIT_LIB ScreenCaptureKit REQUIRED)
     find_library(COREMEDIA_LIB CoreMedia REQUIRED)
     find_library(COREVIDEO_LIB CoreVideo REQUIRED)
+    find_library(COREIMAGE_LIB CoreImage REQUIRED)
+    find_library(IMAGEIO_LIB ImageIO REQUIRED)
     find_library(APPKIT_LIB AppKit REQUIRED)
 
     add_executable(lan_host
@@ -114,10 +115,17 @@ if(APPLE)
         ${SCREENCAPTUREKIT_LIB}
         ${COREMEDIA_LIB}
         ${COREVIDEO_LIB}
+        ${COREIMAGE_LIB}
+        ${IMAGEIO_LIB}
         ${APPKIT_LIB}
     )
 
-    set_target_properties(lan_client lan_host PROPERTIES
+    set_target_properties(lan_client PROPERTIES
         MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.lanscreensuite.client"
+    )
+    set_target_properties(lan_host PROPERTIES
+        MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.lanscreensuite.host"
     )
 endif()

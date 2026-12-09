@@ -1,10 +1,10 @@
 #include "screen_capturer.h"
-#include <QBuffer>
-#include <QImage>
 #include <QMutexLocker>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
+#import <CoreImage/CoreImage.h>
+#import <ImageIO/ImageIO.h>
 #import <AppKit/AppKit.h>
 
 namespace {
@@ -34,9 +34,35 @@ CGFloat currentScaleFactor() {
 @interface LSSStreamOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic, assign) ScreenCapturer* owner;
 @property(nonatomic, assign) int jpegQuality;
+@property(nonatomic, retain) CIContext* ciContext;
+@property(nonatomic, assign) CGColorSpaceRef colorSpace;
 @end
 
 @implementation LSSStreamOutput
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        NSDictionary* opts = @{
+            kCIContextUseSoftwareRenderer : @NO,
+            kCIContextCacheIntermediates : @NO
+        };
+        _ciContext = [[CIContext contextWithOptions:opts] retain];
+        _colorSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        _jpegQuality = 93;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_ciContext release];
+    _ciContext = nil;
+    if (_colorSpace) {
+        CGColorSpaceRelease(_colorSpace);
+        _colorSpace = nullptr;
+    }
+    [super dealloc];
+}
 
 - (void)stream:(SCStream *)stream
     didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
@@ -50,46 +76,29 @@ CGFloat currentScaleFactor() {
     }
 
     CVPixelBufferRef pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer);
-    if (!pixelBuffer) {
+    if (!pixelBuffer || CVPixelBufferGetWidth(pixelBuffer) == 0 || CVPixelBufferGetHeight(pixelBuffer) == 0) {
         return;
     }
 
-    CVPixelBufferLockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-    const size_t width = CVPixelBufferGetWidth(pixelBuffer);
-    const size_t height = CVPixelBufferGetHeight(pixelBuffer);
-    const size_t bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer);
-    const void* baseAddress = CVPixelBufferGetBaseAddress(pixelBuffer);
-    const OSType pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer);
+    @autoreleasepool {
+        CIImage* ciImage = [CIImage imageWithCVPixelBuffer:pixelBuffer];
+        if (!ciImage || !self.ciContext || !self.colorSpace) {
+            return;
+        }
 
-    if (!baseAddress || width == 0 || height == 0) {
-        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-        return;
-    }
+        const CGFloat quality = static_cast<CGFloat>(qBound(85, self.jpegQuality, 98)) / 100.0;
+        NSDictionary* jpegOptions = @{
+            (NSString*)kCGImageDestinationLossyCompressionQuality : @(quality)
+        };
 
-    QImage::Format qtFormat = QImage::Format_Invalid;
-    if (pixelFormat == kCVPixelFormatType_32BGRA || pixelFormat == kCVPixelFormatType_32ARGB) {
-        qtFormat = QImage::Format_ARGB32;
-    }
-
-    QByteArray encoded;
-    if (qtFormat != QImage::Format_Invalid) {
-        QImage img(static_cast<const uchar*>(baseAddress),
-                   static_cast<int>(width),
-                   static_cast<int>(height),
-                   static_cast<int>(bytesPerRow),
-                   qtFormat);
-        QImage copyImg = img.copy();
-        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-
-        QBuffer buf(&encoded);
-        buf.open(QIODevice::WriteOnly);
-        copyImg.save(&buf, "JPG", qBound(85, self.jpegQuality, 98));
-    } else {
-        CVPixelBufferUnlockBaseAddress(pixelBuffer, kCVPixelBufferLock_ReadOnly);
-    }
-
-    if (!encoded.isEmpty()) {
-        self.owner->updateLatestFrame(encoded);
+        NSData* jpegData = [self.ciContext JPEGRepresentationOfImage:ciImage
+                                                          colorSpace:self.colorSpace
+                                                             options:jpegOptions];
+        if (jpegData && jpegData.length > 0 && self.owner) {
+            QByteArray encoded(static_cast<const char*>(jpegData.bytes),
+                               static_cast<qsizetype>(jpegData.length));
+            self.owner->updateLatestFrame(encoded);
+        }
     }
 }
 
@@ -143,11 +152,17 @@ void ScreenCapturer::stopCapture() {
         return;
     }
     SCStream* oldStream = m_d->stream;
+    LSSStreamOutput* oldOutput = m_d->output;
     m_d->stream = nil;
+    m_d->output = nil;
+    if (oldOutput) {
+        oldOutput.owner = nullptr;
+    }
     [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable error) {
         Q_UNUSED(error);
+        [oldStream release];
+        [oldOutput release];
     }];
-    m_d->output = nil;
 }
 
 bool ScreenCapturer::startCaptureMainScreen(int maxPixelWidth, int jpegQuality) {
@@ -192,9 +207,14 @@ bool ScreenCapturer::startCaptureMainScreen(int maxPixelWidth, int jpegQuality) 
             out.jpegQuality = jpegQuality;
 
             SCStream* stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:out];
+            [filter release];
+            [config release];
+
             NSError* addErr = nil;
             [stream addStreamOutput:out type:SCStreamOutputTypeScreen sampleHandlerQueue:m_d->sampleQueue error:&addErr];
             if (addErr) {
+                [stream release];
+                [out release];
                 success = NO;
                 done = YES;
                 dispatch_semaphore_signal(sem);
@@ -274,9 +294,14 @@ bool ScreenCapturer::startCaptureWindow(quint32 windowId, int maxPixelWidth, int
             out.jpegQuality = jpegQuality;
 
             SCStream* stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:out];
+            [filter release];
+            [config release];
+
             NSError* addErr = nil;
             [stream addStreamOutput:out type:SCStreamOutputTypeScreen sampleHandlerQueue:m_d->sampleQueue error:&addErr];
             if (addErr) {
+                [stream release];
+                [out release];
                 success = NO;
                 done = YES;
                 dispatch_semaphore_signal(sem);
