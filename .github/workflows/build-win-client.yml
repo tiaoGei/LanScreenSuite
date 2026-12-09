@@ -1,0 +1,44 @@
+name: Build Windows Client
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-windows-client:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Qt
+        uses: jurplel/install-qt-action@v3
+        with:
+          version: '6.8.0'
+          aqtversion: '==3.2.*'
+
+      - name: Configure CMake
+        shell: pwsh
+        run: |
+          cmake -B build-win -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build lan_client
+        shell: pwsh
+        run: |
+          cmake --build build-win --target lan_client --config Release -j
+
+      - name: Deploy Qt dependencies and package zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/LanScreenSuite-Client-win64 | Out-Null
+          Copy-Item build-win/Release/lan_client.exe dist/LanScreenSuite-Client-win64/
+          windeployqt --release dist/LanScreenSuite-Client-win64/lan_client.exe
+          Compress-Archive -Path dist/LanScreenSuite-Client-win64/* -DestinationPath dist/LanScreenSuite-Client-win64.zip -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanScreenSuite-Client-win64
+          path: dist/LanScreenSuite-Client-win64.zip
